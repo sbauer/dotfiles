@@ -123,11 +123,13 @@ is_git_repo_root() {
 
 get_update_remote() {
   local dir="$1"
+  local full_ref=""
   local branch=""
   local remote=""
 
-  branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
-  if [ -n "$branch" ]; then
+  full_ref="$(git -C "$dir" symbolic-ref --quiet HEAD 2>/dev/null || true)"
+  if [[ "$full_ref" == refs/heads/* ]]; then
+    branch="${full_ref#refs/heads/}"
     remote="$(git -C "$dir" config --get "branch.${branch}.remote" 2>/dev/null || true)"
   fi
   printf '%s\n' "${remote:-origin}"
@@ -135,11 +137,10 @@ get_update_remote() {
 
 verify_existing_repo() {
   local dir="$1"
-  local configured_repo="$2"
+  local expected_repo="$2"
 
-  local expected_repo
-  if ! expected_repo="$(normalize_configured_repo "$configured_repo")"; then
-    echo "Warning: Invalid AGENT_CONFIG_REPO '$configured_repo'. Skipping agent-config setup." >&2
+  if ! expected_repo="$(normalize_configured_repo "$expected_repo")"; then
+    echo "Warning: Invalid AGENT_CONFIG_REPO value. Skipping agent-config setup." >&2
     return 1
   fi
 
@@ -147,12 +148,17 @@ verify_existing_repo() {
   remote="$(get_update_remote "$dir")"
   remote_url="$(git -C "$dir" remote get-url "$remote" 2>/dev/null || true)"
   if [ -z "$remote_url" ]; then
-    echo "Warning: $dir has no URL configured for remote '$remote' (expected $configured_repo). Skipping agent-config setup." >&2
+    echo "Warning: $dir has no URL configured for remote '$remote' (expected $expected_repo). Skipping agent-config setup." >&2
     return 1
   fi
 
-  if ! actual_repo="$(normalize_github_repo "$remote_url")" || [ "$actual_repo" != "$expected_repo" ]; then
-    echo "Warning: $dir remote '$remote' ($remote_url) does not match $configured_repo. Skipping agent-config setup." >&2
+  if ! actual_repo="$(normalize_github_repo "$remote_url")"; then
+    echo "Warning: $dir remote '$remote' uses an unsupported or non-GitHub URL (expected $expected_repo). Skipping agent-config setup." >&2
+    return 1
+  fi
+
+  if [ "$actual_repo" != "$expected_repo" ]; then
+    echo "Warning: $dir remote '$remote' ($actual_repo) does not match $expected_repo. Skipping agent-config setup." >&2
     return 1
   fi
 
@@ -198,10 +204,9 @@ publish_clone() {
 }
 
 clone_agent_config() {
-  local repo="$1"
+  local repo_slug="$1"
   local dest="$2"
-  local repo_slug
-  repo_slug="$(normalize_configured_repo "$repo")" || return 1
+  repo_slug="$(normalize_configured_repo "$repo_slug")" || return 1
 
   local parent_dir
   parent_dir="$(dirname "$dest")"
@@ -212,9 +217,11 @@ clone_agent_config() {
   local ssh_cmd="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10}"
   local cloned=0
 
-  if command -v gh >/dev/null 2>&1 && GH_PROMPT_DISABLED=1 gh auth status >/dev/null 2>&1; then
+  if command -v gh >/dev/null 2>&1 && GH_HOST=github.com GH_PROMPT_DISABLED=1 gh auth status --hostname github.com >/dev/null 2>&1; then
     echo "Attempting to clone $repo_slug via gh..."
-    if GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" gh repo clone "$repo_slug" "$tmp_dest" >/dev/null 2>&1; then
+    if GH_HOST=github.com GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" gh repo clone "$repo_slug" "$tmp_dest" >/dev/null 2>&1 \
+      && is_git_repo_root "$tmp_dest" \
+      && verify_existing_repo "$tmp_dest" "$repo_slug" 2>/dev/null; then
       cloned=1
     else
       rm -rf "$tmp_dest"
@@ -223,7 +230,9 @@ clone_agent_config() {
 
   if [ "$cloned" -eq 0 ] && command -v git >/dev/null 2>&1; then
     echo "Attempting to clone $repo_slug via SSH..."
-    if GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" git clone "git@github.com:${repo_slug}.git" "$tmp_dest" >/dev/null 2>&1; then
+    if GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" git clone "git@github.com:${repo_slug}.git" "$tmp_dest" >/dev/null 2>&1 \
+      && is_git_repo_root "$tmp_dest" \
+      && verify_existing_repo "$tmp_dest" "$repo_slug" 2>/dev/null; then
       cloned=1
     else
       rm -rf "$tmp_dest"
@@ -231,7 +240,9 @@ clone_agent_config() {
 
     if [ "$cloned" -eq 0 ]; then
       echo "Attempting to clone $repo_slug via HTTPS..."
-      if GIT_TERMINAL_PROMPT=0 git clone "https://github.com/${repo_slug}.git" "$tmp_dest" >/dev/null 2>&1; then
+      if GIT_TERMINAL_PROMPT=0 git clone "https://github.com/${repo_slug}.git" "$tmp_dest" >/dev/null 2>&1 \
+        && is_git_repo_root "$tmp_dest" \
+        && verify_existing_repo "$tmp_dest" "$repo_slug" 2>/dev/null; then
         cloned=1
       else
         rm -rf "$tmp_dest"
@@ -261,12 +272,14 @@ run_agent_installer() {
 }
 
 update_and_install_existing_agent_config() {
+  local repo_slug="$1"
+
   if ! is_git_repo_root "$AGENT_CONFIG_DIR"; then
     echo "Warning: $AGENT_CONFIG_DIR exists and is not a git repository root. Skipping agent-config setup." >&2
     return 0
   fi
 
-  if ! verify_existing_repo "$AGENT_CONFIG_DIR" "$AGENT_CONFIG_REPO"; then
+  if ! verify_existing_repo "$AGENT_CONFIG_DIR" "$repo_slug"; then
     return 0
   fi
 
@@ -280,22 +293,28 @@ update_and_install_existing_agent_config() {
 }
 
 install_agent_config() {
+  local repo_slug
+  if ! repo_slug="$(normalize_configured_repo "$AGENT_CONFIG_REPO")"; then
+    echo "Warning: Invalid AGENT_CONFIG_REPO value. Skipping agent-config setup." >&2
+    return 0
+  fi
+
   if [ -e "$AGENT_CONFIG_DIR" ] || [ -L "$AGENT_CONFIG_DIR" ]; then
-    update_and_install_existing_agent_config
+    update_and_install_existing_agent_config "$repo_slug"
     return 0
   fi
 
   local clone_status=0
-  clone_agent_config "$AGENT_CONFIG_REPO" "$AGENT_CONFIG_DIR" || clone_status=$?
+  clone_agent_config "$repo_slug" "$AGENT_CONFIG_DIR" || clone_status=$?
 
   if [ "$clone_status" -eq 0 ]; then
-    echo "Cloned $AGENT_CONFIG_REPO into $AGENT_CONFIG_DIR"
+    echo "Cloned $repo_slug into $AGENT_CONFIG_DIR"
     run_agent_installer
   elif [ "$clone_status" -eq 2 ]; then
     echo "$AGENT_CONFIG_DIR was created concurrently; verifying existing checkout..."
-    update_and_install_existing_agent_config
+    update_and_install_existing_agent_config "$repo_slug"
   else
-    echo "Warning: Could not clone private repo $AGENT_CONFIG_REPO (not authenticated or no access). Skipping agent-config setup." >&2
+    echo "Warning: Could not clone private repo $repo_slug (not authenticated or no access). Skipping agent-config setup." >&2
   fi
 }
 
