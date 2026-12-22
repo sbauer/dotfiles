@@ -5,6 +5,26 @@ DOTFILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AGENT_CONFIG_REPO="${AGENT_CONFIG_REPO:-sbauer/agent-config}"
 AGENT_CONFIG_DIR="${AGENT_CONFIG_DIR:-$HOME/.agent-config}"
 
+while [ "$AGENT_CONFIG_DIR" != "/" ] && [ "${AGENT_CONFIG_DIR%/}" != "$AGENT_CONFIG_DIR" ]; do
+  AGENT_CONFIG_DIR="${AGENT_CONFIG_DIR%/}"
+done
+
+CLONE_TMP_DIR=""
+CLONE_LOCK_DIR=""
+
+cleanup_clone_state() {
+  if [ -n "${CLONE_LOCK_DIR:-}" ]; then
+    rmdir "$CLONE_LOCK_DIR" 2>/dev/null || true
+    CLONE_LOCK_DIR=""
+  fi
+  if [ -n "${CLONE_TMP_DIR:-}" ]; then
+    rm -rf "$CLONE_TMP_DIR"
+    CLONE_TMP_DIR=""
+  fi
+}
+
+trap cleanup_clone_state EXIT
+
 link_file() {
   local source_file="$1"
   local target_file="$2"
@@ -19,62 +39,263 @@ link_file() {
   echo "Linked $target_file -> $source_file"
 }
 
-clone_agent_config() {
-  local repo="$1"
-  local dest="$2"
-  local ssh_cmd="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10}"
+normalize_github_repo() {
+  local lowered
+  lowered="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  local slug=""
 
-  mkdir -p "$(dirname "$dest")"
+  case "$lowered" in
+    git@github.com:*)
+      slug="${lowered#git@github.com:}"
+      ;;
+    ssh://git@github.com/*)
+      slug="${lowered#ssh://git@github.com/}"
+      ;;
+    ssh://git@github.com:22/*)
+      slug="${lowered#ssh://git@github.com:22/}"
+      ;;
+    https://github.com/*)
+      slug="${lowered#https://github.com/}"
+      ;;
+    https://*@github.com/*)
+      local prefix="${lowered#https://}"
+      local userinfo="${prefix%%@github.com/*}"
+      if [ "$userinfo" != "$prefix" ] && [[ "$userinfo" != */* ]]; then
+        slug="${prefix#*@github.com/}"
+      else
+        return 1
+      fi
+      ;;
+    *)
+      return 1
+      ;;
+  esac
 
-  if command -v gh >/dev/null 2>&1 && GH_PROMPT_DISABLED=1 gh auth status >/dev/null 2>&1; then
-    echo "Attempting to clone $repo via gh..."
-    if GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" gh repo clone "$repo" "$dest" >/dev/null 2>&1; then
-      return 0
-    fi
-    rm -rf "$dest"
+  while [ "${slug%/}" != "$slug" ]; do
+    slug="${slug%/}"
+  done
+  slug="${slug%.git}"
+
+  if [[ ! "$slug" =~ ^[a-z0-9._-]+/[a-z0-9._-]+$ ]]; then
+    return 1
   fi
 
-  if command -v git >/dev/null 2>&1; then
-    echo "Attempting to clone $repo via SSH..."
-    if GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" git clone "git@github.com:${repo}.git" "$dest" >/dev/null 2>&1; then
-      return 0
-    fi
-    rm -rf "$dest"
+  printf '%s\n' "$slug"
+}
 
-    echo "Attempting to clone $repo via HTTPS..."
-    if GIT_TERMINAL_PROMPT=0 git clone "https://github.com/${repo}.git" "$dest" >/dev/null 2>&1; then
-      return 0
-    fi
-    rm -rf "$dest"
+normalize_configured_repo() {
+  local input="$1"
+  local normalized=""
+
+  if normalized="$(normalize_github_repo "$input")"; then
+    printf '%s\n' "$normalized"
+    return 0
+  fi
+
+  local lowered
+  lowered="$(printf '%s' "$input" | tr '[:upper:]' '[:lower:]')"
+  while [ "${lowered%/}" != "$lowered" ]; do
+    lowered="${lowered%/}"
+  done
+  lowered="${lowered%.git}"
+
+  if [[ "$lowered" =~ ^[a-z0-9._-]+/[a-z0-9._-]+$ ]]; then
+    printf '%s\n' "$lowered"
+    return 0
   fi
 
   return 1
 }
 
-install_agent_config() {
-  if [ -d "$AGENT_CONFIG_DIR/.git" ]; then
-    echo "Updating existing $AGENT_CONFIG_DIR..."
-    local ssh_cmd="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10}"
-    if ! GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" git -C "$AGENT_CONFIG_DIR" pull --ff-only >/dev/null 2>&1; then
-      echo "Warning: Could not update $AGENT_CONFIG_DIR; continuing with existing checkout." >&2
-    fi
-  elif [ -e "$AGENT_CONFIG_DIR" ] || [ -L "$AGENT_CONFIG_DIR" ]; then
-    echo "Warning: $AGENT_CONFIG_DIR exists and is not a git repository. Skipping agent-config setup." >&2
-    return 0
-  else
-    if ! clone_agent_config "$AGENT_CONFIG_REPO" "$AGENT_CONFIG_DIR"; then
-      echo "Warning: Could not clone private repo $AGENT_CONFIG_REPO (not authenticated or no access). Skipping agent-config setup." >&2
-      return 0
-    fi
-    echo "Cloned $AGENT_CONFIG_REPO into $AGENT_CONFIG_DIR"
+is_git_repo_root() {
+  local dir="$1"
+  if [ ! -d "$dir" ] || ! command -v git >/dev/null 2>&1; then
+    return 1
   fi
 
+  local repo_root resolved_root resolved_dir
+  repo_root="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  resolved_root="$(cd "$repo_root" && pwd -P)" || return 1
+  resolved_dir="$(cd "$dir" && pwd -P)" || return 1
+
+  [ "$resolved_root" = "$resolved_dir" ]
+}
+
+get_update_remote() {
+  local dir="$1"
+  local branch=""
+  local remote=""
+
+  branch="$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  if [ -n "$branch" ]; then
+    remote="$(git -C "$dir" config --get "branch.${branch}.remote" 2>/dev/null || true)"
+  fi
+  printf '%s\n' "${remote:-origin}"
+}
+
+verify_existing_repo() {
+  local dir="$1"
+  local configured_repo="$2"
+
+  local expected_repo
+  if ! expected_repo="$(normalize_configured_repo "$configured_repo")"; then
+    echo "Warning: Invalid AGENT_CONFIG_REPO '$configured_repo'. Skipping agent-config setup." >&2
+    return 1
+  fi
+
+  local remote remote_url actual_repo
+  remote="$(get_update_remote "$dir")"
+  remote_url="$(git -C "$dir" remote get-url "$remote" 2>/dev/null || true)"
+  if [ -z "$remote_url" ]; then
+    echo "Warning: $dir has no URL configured for remote '$remote' (expected $configured_repo). Skipping agent-config setup." >&2
+    return 1
+  fi
+
+  if ! actual_repo="$(normalize_github_repo "$remote_url")" || [ "$actual_repo" != "$expected_repo" ]; then
+    echo "Warning: $dir remote '$remote' ($remote_url) does not match $configured_repo. Skipping agent-config setup." >&2
+    return 1
+  fi
+
+  return 0
+}
+
+publish_clone() {
+  local src="$1"
+  local dest="$2"
+  local parent_dir base_name lock_dir
+  parent_dir="$(dirname "$dest")"
+  base_name="$(basename "$dest")"
+  lock_dir="$parent_dir/.${base_name#.}.lock"
+
+  local attempts=0
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 50 ]; then
+      return 1
+    fi
+    sleep 0.1
+  done
+  CLONE_LOCK_DIR="$lock_dir"
+
+  local status=0
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    status=2
+  elif mv --version >/dev/null 2>&1; then
+    if ! mv -T "$src" "$dest" 2>/dev/null; then
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        status=2
+      else
+        status=1
+      fi
+    fi
+  elif ! mv "$src" "$dest"; then
+    status=1
+  fi
+
+  rmdir "$lock_dir" 2>/dev/null || true
+  CLONE_LOCK_DIR=""
+  return "$status"
+}
+
+clone_agent_config() {
+  local repo="$1"
+  local dest="$2"
+  local repo_slug
+  repo_slug="$(normalize_configured_repo "$repo")" || return 1
+
+  local parent_dir
+  parent_dir="$(dirname "$dest")"
+  mkdir -p "$parent_dir" || return 1
+
+  CLONE_TMP_DIR="$(mktemp -d "$parent_dir/.agent-config.tmp.XXXXXX")" || return 1
+  local tmp_dest="$CLONE_TMP_DIR/repo"
+  local ssh_cmd="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10}"
+  local cloned=0
+
+  if command -v gh >/dev/null 2>&1 && GH_PROMPT_DISABLED=1 gh auth status >/dev/null 2>&1; then
+    echo "Attempting to clone $repo_slug via gh..."
+    if GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" gh repo clone "$repo_slug" "$tmp_dest" >/dev/null 2>&1; then
+      cloned=1
+    else
+      rm -rf "$tmp_dest"
+    fi
+  fi
+
+  if [ "$cloned" -eq 0 ] && command -v git >/dev/null 2>&1; then
+    echo "Attempting to clone $repo_slug via SSH..."
+    if GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" git clone "git@github.com:${repo_slug}.git" "$tmp_dest" >/dev/null 2>&1; then
+      cloned=1
+    else
+      rm -rf "$tmp_dest"
+    fi
+
+    if [ "$cloned" -eq 0 ]; then
+      echo "Attempting to clone $repo_slug via HTTPS..."
+      if GIT_TERMINAL_PROMPT=0 git clone "https://github.com/${repo_slug}.git" "$tmp_dest" >/dev/null 2>&1; then
+        cloned=1
+      else
+        rm -rf "$tmp_dest"
+      fi
+    fi
+  fi
+
+  local status=1
+  if [ "$cloned" -eq 1 ]; then
+    status=0
+    publish_clone "$tmp_dest" "$dest" || status=$?
+  fi
+
+  rm -rf "$CLONE_TMP_DIR"
+  CLONE_TMP_DIR=""
+  return "$status"
+}
+
+run_agent_installer() {
   local agent_installer="$AGENT_CONFIG_DIR/install.sh"
   if [ -f "$agent_installer" ]; then
     echo "Running $agent_installer..."
     bash "$agent_installer"
   else
     echo "Warning: $agent_installer not found. Skipping agent-config installation." >&2
+  fi
+}
+
+update_and_install_existing_agent_config() {
+  if ! is_git_repo_root "$AGENT_CONFIG_DIR"; then
+    echo "Warning: $AGENT_CONFIG_DIR exists and is not a git repository root. Skipping agent-config setup." >&2
+    return 0
+  fi
+
+  if ! verify_existing_repo "$AGENT_CONFIG_DIR" "$AGENT_CONFIG_REPO"; then
+    return 0
+  fi
+
+  echo "Updating existing $AGENT_CONFIG_DIR..."
+  local ssh_cmd="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10}"
+  if ! GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$ssh_cmd" git -C "$AGENT_CONFIG_DIR" pull --ff-only >/dev/null 2>&1; then
+    echo "Warning: Could not update $AGENT_CONFIG_DIR; continuing with existing checkout." >&2
+  fi
+
+  run_agent_installer
+}
+
+install_agent_config() {
+  if [ -e "$AGENT_CONFIG_DIR" ] || [ -L "$AGENT_CONFIG_DIR" ]; then
+    update_and_install_existing_agent_config
+    return 0
+  fi
+
+  local clone_status=0
+  clone_agent_config "$AGENT_CONFIG_REPO" "$AGENT_CONFIG_DIR" || clone_status=$?
+
+  if [ "$clone_status" -eq 0 ]; then
+    echo "Cloned $AGENT_CONFIG_REPO into $AGENT_CONFIG_DIR"
+    run_agent_installer
+  elif [ "$clone_status" -eq 2 ]; then
+    echo "$AGENT_CONFIG_DIR was created concurrently; verifying existing checkout..."
+    update_and_install_existing_agent_config
+  else
+    echo "Warning: Could not clone private repo $AGENT_CONFIG_REPO (not authenticated or no access). Skipping agent-config setup." >&2
   fi
 }
 
