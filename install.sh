@@ -146,19 +146,19 @@ verify_existing_repo() {
 
   local remote remote_url actual_repo
   remote="$(get_update_remote "$dir")"
-  remote_url="$(git -C "$dir" remote get-url "$remote" 2>/dev/null || true)"
+  remote_url="$(git -C "$dir" ls-remote --get-url -- "$remote" 2>/dev/null || true)"
   if [ -z "$remote_url" ]; then
-    echo "Warning: $dir has no URL configured for remote '$remote' (expected $expected_repo). Skipping agent-config setup." >&2
+    echo "Warning: $dir has no URL configured for its update remote (expected $expected_repo). Skipping agent-config setup." >&2
     return 1
   fi
 
   if ! actual_repo="$(normalize_github_repo "$remote_url")"; then
-    echo "Warning: $dir remote '$remote' uses an unsupported or non-GitHub URL (expected $expected_repo). Skipping agent-config setup." >&2
+    echo "Warning: $dir update remote uses an unsupported or non-GitHub URL (expected $expected_repo). Skipping agent-config setup." >&2
     return 1
   fi
 
   if [ "$actual_repo" != "$expected_repo" ]; then
-    echo "Warning: $dir remote '$remote' ($actual_repo) does not match $expected_repo. Skipping agent-config setup." >&2
+    echo "Warning: $dir update remote ($actual_repo) does not match $expected_repo. Skipping agent-config setup." >&2
     return 1
   fi
 
