@@ -6,7 +6,7 @@ plugins=(git)
 source $ZSH/oh-my-zsh.sh
 alias zshconfig="code ~/.zshrc"
 
-eval "$(rbenv init - zsh)"
+command -v rbenv >/dev/null && eval "$(rbenv init - zsh)"
 export PATH="/opt/homebrew/opt/openssl@1.1/bin:$PATH"
 
 export NVM_DIR="$HOME/.nvm"
